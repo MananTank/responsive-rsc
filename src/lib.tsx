@@ -1,17 +1,17 @@
 "use client";
 
-import { createStore, useStore } from "./store";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   Suspense,
   createContext,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
-  useTransition,
 } from "react";
 
 // General types -------------------------------------
@@ -21,104 +21,110 @@ export type SetSearchParams = React.Dispatch<
   React.SetStateAction<SearchParams>
 >;
 
+type Cache = {
+  /** Provider value the server sent for each visited URL */
+  pages: Map<string, SearchParams>;
+  /** Rendered children of each ResponsiveSuspense, by section and search params */
+  sections: Map<string, React.ReactNode>;
+};
+
+type RSCCache = {
+  cache: Cache;
+  params: SearchParams;
+  /** Search params of the URL, ignoring a navigation in progress */
+  settledParams: SearchParams;
+  isNavigating: boolean;
+  /** Whether the children passed by the server were rendered for the current URL */
+  isContentCurrent: boolean;
+  requestContent: () => void;
+};
+
 // contexts --------------------------------------------
 
 const ResponsiveSearchParamsCtx = createContext<SearchParams | undefined>(
   undefined
 );
 
-const PageSearchParamsCtx = createContext<SearchParams>({});
-
 const SetResponsiveSearchParamsCtx = createContext<SetSearchParams | undefined>(
   undefined
 );
 
+const RSCCacheCtx = createContext<RSCCache | undefined>(undefined);
+
 const IsRSCPendingCtx = createContext<boolean | undefined>(undefined);
-
-// stores ----------------------------------------------
-
-const pendingSearchParamsStore = createStore<SearchParams | undefined>(
-  undefined
-);
 
 // Internals --------------------------------
 
-function stringifySearchParams(params: SearchParams) {
-  const keys = Object.keys(params).sort();
-  const urlSearchParams = new URLSearchParams(window.location.search);
+// The URL each provider value was rendered for. The router can restore a page's
+// content under a different URL, because pushState changes only the URL.
+// Module level, so that it is still known after the provider remounts.
+const contentUrls = new WeakMap<SearchParams, string>();
 
-  for (const key of keys) {
-    const val = params[key];
-    if (val) {
-      if (Array.isArray(val)) {
-        for (const v of val) {
-          urlSearchParams.append(key, v);
-        }
-      } else {
-        urlSearchParams.set(key, val);
-      }
+function createCache(): Cache {
+  return { pages: new Map(), sections: new Map() };
+}
+
+function toValues(val: string | string[] | undefined) {
+  return [val].flat().filter((v): v is string => !!v);
+}
+
+function updateSearchParams(current: string, params: SearchParams) {
+  const urlSearchParams = new URLSearchParams(current);
+
+  for (const key of Object.keys(params).sort()) {
+    urlSearchParams.delete(key);
+    for (const val of toValues(params[key])) {
+      urlSearchParams.append(key, val);
     }
   }
 
   return urlSearchParams.toString();
 }
 
+/** Same key for the same search params, whatever their order in the URL */
+function getPageKey(search: string) {
+  const urlSearchParams = new URLSearchParams(search);
+  urlSearchParams.sort();
+  return urlSearchParams.toString();
+}
+
+function getSectionKey(id: string, used: string[], params: SearchParams) {
+  return JSON.stringify([id, ...used.map((key) => toValues(params[key]))]);
+}
+
+function parseSearchParams(search: string) {
+  const urlSearchParams = new URLSearchParams(search);
+  const params: SearchParams = {};
+  for (const key of urlSearchParams.keys()) {
+    const values = urlSearchParams.getAll(key);
+    params[key] = values.length > 1 ? values : values[0];
+  }
+  return params;
+}
+
 function CacheRSC(props: {
-  searchParamsUsed: string[];
   children: React.ReactNode;
-  cacheKey: string;
-  childrenCache: Map<string, React.ReactNode>;
+  sections: Cache["sections"];
+  sectionKey: string;
+  settledSectionKey: string;
   suspendOnTransition: boolean;
   isPending: boolean;
 }) {
-  const { childrenCache, isPending } = props;
+  const { sections, sectionKey, isPending } = props;
 
-  if (isPending && props.suspendOnTransition) {
-    throw new Promise<void>((resolve) => {
-      const unsubscribe = pendingSearchParamsStore.subscribe(() => {
-        const val = pendingSearchParamsStore.getValue();
-        if (!val) {
-          resolve();
-          unsubscribe();
-        }
-      });
-    });
+  if (isPending) {
+    if (props.suspendOnTransition) {
+      // never resolves - ResponsiveSuspense renders this again after the navigation
+      throw new Promise<void>(() => {});
+    }
+    return sections.get(props.settledSectionKey) ?? props.children;
   }
 
-  const cachedChildren = childrenCache.get(props.cacheKey);
-
-  if (cachedChildren) {
-    return cachedChildren;
+  if (!sections.has(sectionKey)) {
+    sections.set(sectionKey, props.children);
   }
 
-  if (!isPending) {
-    childrenCache.set(props.cacheKey, props.children);
-  }
-
-  return props.children;
-}
-
-function useCacheKey(searchParamsUsed: string[]) {
-  const responsiveSearchParams = useResponsiveSearchParams();
-
-  const cacheKey = useMemo(() => {
-    return searchParamsUsed
-      .filter((key) => responsiveSearchParams[key])
-      .map((key) => `${key}=${responsiveSearchParams[key]}`)
-      .join("&");
-  }, [responsiveSearchParams, searchParamsUsed]);
-
-  return cacheKey;
-}
-
-function useIsSearchParamsPending(searchParamNames: string[]) {
-  const pendingSearchParams = useStore(pendingSearchParamsStore);
-  return useMemo(() => {
-    return (
-      !!pendingSearchParams &&
-      searchParamNames.some((key) => pendingSearchParams[key])
-    );
-  }, [pendingSearchParams, searchParamNames]);
+  return sections.get(sectionKey);
 }
 
 // Components -----------------------------------------
@@ -131,84 +137,121 @@ export type ResponsiveSearchParamsProviderProps = {
 export function ResponsiveSearchParamsProvider(
   props: ResponsiveSearchParamsProviderProps
 ) {
+  const { value } = props;
   const pathname = usePathname();
   const router = useRouter();
-  const [isRoutePending, startRouteTransition] = useTransition();
+  const pageKey = getPageKey(useSearchParams().toString());
 
-  const pageSearchParams = props.value;
-  const visitedSearchParamsRef = useRef(new Set<string>());
-
-  const [searchParamsOverride, setSearchParamsOverride] = useState<
+  const [optimisticParams, setOptimisticParams] = useState<
     SearchParams | undefined
   >(undefined);
+  const [currentCache, setCache] = useState(createCache);
+  let cache = currentCache;
+
+  if (!contentUrls.has(value)) {
+    contentUrls.set(value, pageKey);
+  }
+  const isContentCurrent = contentUrls.get(value) === pageKey;
+  const visitedValue = cache.pages.get(pageKey);
+
+  // New content for a visited URL means that the page was refreshed, so
+  // everything cached before that is outdated
+  if (isContentCurrent && visitedValue && visitedValue !== value) {
+    cache = createCache();
+    setCache(cache);
+  }
 
   useEffect(() => {
-    if (!isRoutePending) {
-      pendingSearchParamsStore.setValue(undefined);
+    if (isContentCurrent) {
+      cache.pages.set(pageKey, value);
     }
-  }, [isRoutePending]);
+  }, [cache, isContentCurrent, pageKey, value]);
 
-  const responsiveSearchParams = useMemo(() => {
-    return {
-      ...pageSearchParams,
-      ...searchParamsOverride,
-    };
-  }, [searchParamsOverride, pageSearchParams]);
+  const settledParams = useMemo(() => {
+    if (isContentCurrent) {
+      return value;
+    }
+    return visitedValue ?? parseSearchParams(pageKey);
+  }, [isContentCurrent, pageKey, value, visitedValue]);
+
+  const params = optimisticParams ?? settledParams;
 
   const setResponsiveSearchParams: SetSearchParams = useCallback(
-    (newSearchParamsDispatch) => {
-      const newSearchParams =
-        typeof newSearchParamsDispatch === "function"
-          ? newSearchParamsDispatch(responsiveSearchParams)
-          : newSearchParamsDispatch;
+    (action) => {
+      const newParams = {
+        ...params,
+        ...(typeof action === "function" ? action(params) : action),
+      };
+      const search = updateSearchParams(window.location.search, newParams);
+      const query = search ? `?${search}` : "";
+      const newPageKey = getPageKey(search);
+      const visitedParams = cache.pages.get(newPageKey);
 
-      setSearchParamsOverride(newSearchParams);
-      const searchParamsString = stringifySearchParams(newSearchParams);
+      setOptimisticParams(visitedParams ?? newParams);
 
-      // if this search params was already visited
-      if (visitedSearchParamsRef.current.has(searchParamsString)) {
-        // update window without reloading
-        window.history.pushState({}, "", `${pathname}?${searchParamsString}`);
-        return;
-      }
-
-      // if this search params is new
-      visitedSearchParamsRef.current.add(searchParamsString);
-
-      // calculate pending search params by comparing new search params with current search params
-      const _pendingSearchParams: SearchParams = {};
-      for (const key in newSearchParams) {
-        if (
-          newSearchParams[key]?.toString() !==
-          responsiveSearchParams[key]?.toString()
-        ) {
-          _pendingSearchParams[key] = newSearchParams[key];
+      startTransition(() => {
+        if (!visitedParams) {
+          router.push(`${pathname}${query}`, { scroll: false });
+        } else if (newPageKey === getPageKey(window.location.search)) {
+          // cancels the navigation in progress, if any
+          window.history.replaceState(null, "", window.location.href);
+        } else {
+          // update URL without a request to the server
+          window.history.pushState(
+            null,
+            "",
+            `${window.location.pathname}${query}`
+          );
         }
-      }
-
-      pendingSearchParamsStore.setValue(_pendingSearchParams);
-
-      startRouteTransition(() => {
-        router.replace(
-          `${pathname}${searchParamsString ? `?${searchParamsString}` : ""}`,
-          {
-            scroll: false,
-          }
-        );
+        // applied together with the new URL
+        setOptimisticParams(undefined);
       });
     },
-    [pathname, router, responsiveSearchParams]
+    [cache, params, pathname, router]
+  );
+
+  const requestedPageKeyRef = useRef<string | undefined>(undefined);
+
+  useEffect(() => {
+    if (isContentCurrent) {
+      requestedPageKeyRef.current = undefined;
+    }
+  }, [isContentCurrent]);
+
+  const requestContent = useCallback(() => {
+    if (requestedPageKeyRef.current !== pageKey) {
+      requestedPageKeyRef.current = pageKey;
+      router.refresh();
+    }
+  }, [pageKey, router]);
+
+  const isNavigating = !!optimisticParams;
+  const rscCache = useMemo(
+    () => ({
+      cache,
+      params,
+      settledParams,
+      isNavigating,
+      isContentCurrent,
+      requestContent,
+    }),
+    [
+      cache,
+      params,
+      settledParams,
+      isNavigating,
+      isContentCurrent,
+      requestContent,
+    ]
   );
 
   return (
-    <ResponsiveSearchParamsCtx.Provider value={responsiveSearchParams}>
-      <PageSearchParamsCtx.Provider value={pageSearchParams}>
-        <SetResponsiveSearchParamsCtx.Provider
-          value={setResponsiveSearchParams}
-        >
+    <ResponsiveSearchParamsCtx.Provider value={params}>
+      <SetResponsiveSearchParamsCtx.Provider value={setResponsiveSearchParams}>
+        <RSCCacheCtx.Provider value={rscCache}>
           {props.children}
-        </SetResponsiveSearchParamsCtx.Provider>
-      </PageSearchParamsCtx.Provider>
+        </RSCCacheCtx.Provider>
+      </SetResponsiveSearchParamsCtx.Provider>
     </ResponsiveSearchParamsCtx.Provider>
   );
 }
@@ -221,26 +264,47 @@ export type ResponsiveSuspenseProps = {
 };
 
 export function ResponsiveSuspense(props: ResponsiveSuspenseProps) {
-  const cacheKey = useCacheKey(props.searchParamsUsed);
-  const [childrenCache] = useState(() => new Map<string, React.ReactNode>());
-  const isPending = useIsSearchParamsPending(props.searchParamsUsed);
+  const { searchParamsUsed, suspendOnTransition = true } = props;
+  const rscCache = useContext(RSCCacheCtx);
+  if (rscCache === undefined) {
+    throw new Error(
+      "ResponsiveSuspense must be used within a <ResponsiveSearchParamsProvider>"
+    );
+  }
+
+  const { cache, isNavigating, isContentCurrent, requestContent } = rscCache;
+  const id = useId();
+  const sectionKey = getSectionKey(id, searchParamsUsed, rscCache.params);
+  const isCached = cache.sections.has(sectionKey);
+  const isPending = isNavigating && !isCached;
+  const isMissing = !isNavigating && !isContentCurrent && !isCached;
+
+  useEffect(() => {
+    if (isMissing) {
+      requestContent();
+    }
+  }, [isMissing, requestContent]);
 
   return (
     <Suspense fallback={props.fallback}>
-      <IsRSCPendingCtx.Provider value={isPending}>
-        <CacheRSC
-          isPending={isPending}
-          suspendOnTransition={
-            props.suspendOnTransition === undefined
-              ? true
-              : props.suspendOnTransition
-          }
-          searchParamsUsed={props.searchParamsUsed}
-          cacheKey={cacheKey}
-          childrenCache={childrenCache}
-        >
-          {props.children}
-        </CacheRSC>
+      <IsRSCPendingCtx.Provider value={isPending || isMissing}>
+        {isMissing ? (
+          props.fallback
+        ) : (
+          <CacheRSC
+            isPending={isPending}
+            suspendOnTransition={suspendOnTransition}
+            sections={cache.sections}
+            sectionKey={sectionKey}
+            settledSectionKey={getSectionKey(
+              id,
+              searchParamsUsed,
+              rscCache.settledParams
+            )}
+          >
+            {props.children}
+          </CacheRSC>
+        )}
       </IsRSCPendingCtx.Provider>
     </Suspense>
   );

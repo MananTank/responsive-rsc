@@ -109,11 +109,11 @@ export function Filter() {
     // when this setting new search params -
     // the `Foo` component will immediately suspend and show the `FooSkeleton` if this filter is being set for the first time
     // `Foo` will immediately show data if this filter was set previously and previously shown element will be displayed
-    setResponsiveSearchParams(v => {
+    setResponsiveSearchParams(v => ({
       ...v, // don't overwrite other search params - if any
       from: newFrom,
       to: newTo
-    })
+    }))
   }
 
   // use `from` and `to` to show the currently selected date range
@@ -124,12 +124,31 @@ export function Filter() {
 
 While this Example only shows a single Filter component and Single RSC - It also works with multiple filters and multiple RSCs on the same page - You just need to follow the same pattern shown above
 
+### Clearing a search param
+
+Set it to `undefined` to remove it from the URL:
+
+```tsx
+setResponsiveSearchParams(v => ({ ...v, from: undefined, to: undefined }))
+```
+
+### Showing fresh data
+
+Cached RSCs are kept until the page is refreshed. Call `router.refresh()`, or `revalidatePath` in a Server Action, to show new data. This also drops the RSCs cached for other search params.
+
 ## Important Notes
+
+* Requires Next.js 14.1 or later.
+* Every search params update adds a browser history entry, so the back button returns to the previous search params.
 
 * If you use `responsive-rsc` for a RSC component - all the RSC component that depend on search params must also use `responsive-rsc` - wrapped in `ResponsiveSuspense` component.
 * There should only be a single `ResponsiveSearchParamsProvider` per page
 * When using `useSetResponsiveSearchParams` hook - you should avoid overwriting other search params by only updating the search params that you are interested in updating - See above example.
 
+
+## Contributing
+
+Run `pnpm test` to run the browser tests, and `pnpm changeset` to describe your change for the changelog. Merging a PR with a changeset opens a "Version Packages" PR, and merging that one publishes to npm.
 
 ## License
 
